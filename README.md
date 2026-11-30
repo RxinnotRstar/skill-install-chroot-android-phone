@@ -352,6 +352,8 @@ KSU 模块                /data/adb/modules/chroot_manager/
 12. **WebUI 的 `status.sh` 不许 chroot**：它每 2 秒跑一次，三次 chroot 加扫全表要 640 ms，请求堆积之后点按钮就像没反应。优化到 122 ms 的做法是一次 `pgrep -x` 拿多个进程。
 13. **慢任务必须后台跑**：GPU 检测同步跑十几秒会把 `ksu.exec` 通道堵死，前端转圈然后报错。
 14. **前端不能等回调才解锁**：回调丢了界面就永久假死。点按钮先乐观改 UI，1.8 秒后无论回调来没来都解锁。
+15. **KSU WebUI 拉起的进程会继承管理器 App 的 cgroup**：`setsid`、root、`PPID=1` 全都不改变 cgroup 归属，App 退到后台被冻结时整组一起冻。表现是管理器显示 `running`、PID 都在，实际 `xdpyinfo` 超时、画面不动。取证看 `/proc/<pid>/wchan` 是不是 `do_freezer_trap`。修法见 a7.7 第⑤条。
+16. **`trap 'handler' INT TERM` 执行完会继续跑**，不是退出。信号里必须显式 `exit`，否则老进程杀不死；另外退出时无条件 `rm -rf` 锁目录，会把接班实例的锁一起删掉，结果是两个守护同时消费同一个队列、同一请求执行两遍。
 
 ---
 
@@ -362,7 +364,7 @@ KSU 模块                /data/adb/modules/chroot_manager/
 ├── README.md                   本文件
 ├── LICENSE
 └── docs/
-    ├── SKILL.md                完整手册（4800 行，含所有脚本源码、C 源码、Python 脚本）
+    ├── SKILL.md                完整手册（约 5100 行，含所有脚本源码、C 源码、Python 脚本）
     └── aaudio_bridge_unix.c    容器音频桥（手册 b11.1 里也有全文，单独放一份方便直接编译）
 ```
 

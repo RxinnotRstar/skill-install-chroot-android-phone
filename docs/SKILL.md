@@ -98,6 +98,7 @@ A 的完成标准就一句话：手机点开 Termux:X11，看到 KDE 桌面，�
 - 标「容器」的代码块是 ②，统一走 `chroot` 模板。
 - 出现 `/workspace` 的一律是 ③（agent 沙盒里的路径），别拿去 ① 跑，那里没有这个路径。
 - 要「看一眼」的截图，从 ① 或 ② 产出后必须落到工作区，④ 才读得到；④ 读 `/sdcard` 和容器路径都会失败。
+- **KSU WebUI 里的 `ksu.exec` 不等于 ①**。它虽然也是 uid=0，但会继承 KernelSU 管理器 App 的 cgroup；App 退到后台被系统冻结时，整组进程一起冻。`setsid`、root、`PPID=1` 都改不了这个归属，详见 a7.7 第⑤条。
 
 开工第一件事，确认身份：
 
@@ -842,6 +843,79 @@ cpulse_pid() { cpid pulseaudio; }
 audio_follow() { [ "$(cat "$STATE/audio.follow" 2>/dev/null)" = "0" ] && echo 0 || echo 1; }
 ```
 
+**必须再加一段：脱离 App cgroup。** 这是 a7.7 第⑤条的实现，别省：
+
+```sh
+# KSU WebUI 的 ksu.exec 会让脚本继承管理器 App 的 v2 cgroup。
+# setsid / root / PPID=1 都不改变 cgroup 归属，App 退后台会把整组冻住。
+# 放在 lib.sh 末尾，被 source 时立刻执行：所有任务入口都过这一道。
+escape_app_cgroup() {
+  [ -w /sys/fs/cgroup/cgroup.procs ] || return 0
+  echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+}
+escape_app_cgroup || echo "警告：无法脱离 App cgroup，后台冻结仍可能波及任务" >&2
+
+# 判断 pid 是否被 cgroup freezer 冻住（区别于被 SIGSTOP 挂起）
+cgroup_frozen_pid() {
+  _fp=$1
+  [ -n "$_fp" ] && [ -r "/proc/$_fp/cgroup" ] || return 1
+  _fw=
+  read -r _fw < "/proc/$_fp/wchan" 2>/dev/null
+  [ "$_fw" = "do_freezer_trap" ] && return 0
+
+  _fc=
+  while IFS=: read -r _fh _fctrl _fpath; do
+    [ "$_fh" = "0" ] && { _fc=$_fpath; break; }
+  done < "/proc/$_fp/cgroup" 2>/dev/null
+  [ -n "$_fc" ] || return 1
+  while [ -n "$_fc" ] && [ "$_fc" != "/" ]; do
+    _fv=
+    read -r _fv < "/sys/fs/cgroup$_fc/cgroup.freeze" 2>/dev/null
+    [ "$_fv" = "1" ] && return 0
+    _fc=${_fc%/*}
+    [ -n "$_fc" ] || _fc=/
+  done
+  return 1
+}
+
+# 把冻住的进程搬出冻结组，等于就地解冻。
+# 比重启干净：队列、锁、pid 记录都不用动，积压请求也不会丢。
+thaw_pid() {
+  _tp=$1
+  [ -n "$_tp" ] && [ -d "/proc/$_tp" ] || return 1
+  cgroup_frozen_pid "$_tp" || return 0
+  echo "$_tp" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || return 1
+  cgroup_frozen_pid "$_tp" && return 1
+  return 0
+}
+
+# 把「已经在跑、但还冻在旧 cgroup 里」的存量进程一次搬出来。
+# 只在启动/重启入口调用；它要扫 /proc/*/root 全表，status.sh 里绝对不能调（a7.7 第①条）。
+adopt_chroot_cgroup() {
+  [ -w /sys/fs/cgroup/cgroup.procs ] || return 1
+  {
+    ls -l /proc/[0-9]*/root 2>/dev/null \
+      | grep -F -e "-> $M" | grep -o -e "/proc/[0-9]*" | cut -d/ -f3
+    xs_pid
+    # 音频桥是宿主进程（root 是 /），不在上面那批里，单独按 comm 找
+    for _d in /proc/[0-9]*; do
+      read -r _c < "$_d/comm" 2>/dev/null || continue
+      case "$_c" in
+        aaudio_bridge|aaudio_bridge_u) echo "${_d#/proc/}" ;;
+      esac
+    done
+  } | sort -u | while read -r _p; do
+    [ -n "$_p" ] && [ -d "/proc/$_p" ] || continue
+    echo "$_p" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+  done
+}
+```
+
+- 前三个函数全用 shell 内建读 `/proc` 和 `/sys`，不 fork `awk`/`cat`。`status.sh` 每 2 秒调一次，这里塞外部命令会把响应从 120ms 抬到 200ms 以上，正是 a7.7 第①条要避免的事。
+- `escape_app_cgroup` 只迁当前进程。之后 fork 出来的子进程自动继承根 cgroup，**不用逐个迁**。
+- `adopt_chroot_cgroup` 要扫 `/proc/*/root` 全表，只在 `start.sh` / `restart.sh` 的 worker 里调，**status.sh 里绝对不能调**。
+- 写 `/sys/fs/cgroup/cgroup.procs` 是内核运行状态，不落盘、不碰任何分区，重启即无；脚本本身在 `/data/adb`，重启后照常生效。
+
 - `inbox` 是唯一进容器的入口，别在任务脚本里直接写 `chroot`（a7.7 第①条：status.sh 里连 chroot 都不许有）。
 - 函数定义顺序无所谓（sh 是运行时解析），但 `cpulse_pid` 依赖 `cpid`，两个都得在 lib.sh 里。
 
@@ -907,7 +981,15 @@ done
 # X server 的 comm 是 main（app_process 主线程名），只能按 cmdline 匹配
 xs=$(pgrep -f 'termux-x11 [:]0' 2>/dev/null | head -1)
 
+# 进程存在不等于能运行：核心进程可能已被 Android 后台冻结连坐
+externalFreeze=0
+for p in $xs $kwin $svc; do
+  [ -n "$p" ] || continue
+  if cgroup_frozen_pid "$p"; then externalFreeze=1; break; fi
+done
+
 if is_frozen; then state=frozen
+elif [ "$externalFreeze" = "1" ]; then state=extfrozen
 elif [ -n "$kwin" ]; then state=running
 elif [ -n "$xs" ]; then state=half
 else state=stopped
@@ -935,10 +1017,12 @@ echo "disk=$disk"
 echo "diskpct=$diskpct"
 echo "mem=$mem"
 echo "swap=$swap"
+echo "externalFreeze=$externalFreeze"
 echo "debug=1"
 ```
 
-- `state` 四态：`running` / `frozen` / `half`（X 起着、桌面没拉起）/ `stopped`。
+- `state` 五态：`running` / `frozen`（管理器自己挂起的）/ `extfrozen`（被安卓后台冻结的）/ `half`（X 起着、桌面没拉起）/ `stopped`。
+- `frozen` 和 `extfrozen` 必须分开：前者用 `kill -CONT` 能解，后者得把进程搬出冻结 cgroup，处理方式完全不同。混成一个状态，按钮就会做错事。
 - `svc` 只是示例字段，没挂常驻服务就删掉对应那两行，UI 里也别显示。
 - `disk`/`diskpct` 取自 `df -h /data` 的第 4、5 列，注意 a1 提到的「Mounted on 会骗人」，这里只取前五列所以不受影响。
 
@@ -971,6 +1055,10 @@ if is_frozen; then
 fi
 [ -d "$M" ] || { log "错误：rootfs 不存在 $M"; exit 1; }
 [ -f "$XAPK" ] || { log "错误：缺 loader.apk $XAPK"; exit 1; }
+
+# worker 本身已经在 lib.sh 里脱了 App cgroup；
+# 这里再顺手把补丁生效前拉起、还冻在旧 cgroup 里的进程救出来。
+adopt_chroot_cgroup
 
 log "== 1/5 基础挂载"
 mnt $M/proc    mount -t proc proc $M/proc
@@ -1057,6 +1145,42 @@ log "== 5/5 之后这里挂你的常驻服务"
 
 log ""
 log "== 完成  X=$(xs_pid) kwin=$(kwin_pid) plasma=$(plasma_pid)"
+log "现在点开 Termux:X11 就是桌面"
+hist "桌面启动完成"
+```
+
+**但上面最后四行不能直接收工。** 把 `log ""` 到 `hist "桌面启动完成"` 这四行整段换成下面的门槛，否则「进程在」和「桌面能用」会被混为一谈（a7.7 第⑤条就是这么误报的）：
+
+```sh
+# ---------- 完成门槛：PID、冻结、协议三层都过才算成功 ----------
+_x=$(xs_pid)
+_k=$(kwin_pid)
+_p=$(plasma_pid)
+if [ -z "$_x" ] || [ -z "$_k" ] || [ -z "$_p" ]; then
+  log ""
+  log "错误：核心进程不完整，X=$_x kwin=$_k plasma=$_p"
+  hist "桌面启动失败：核心进程不完整"
+  exit 1
+fi
+for _check_pid in $_x $_k $_p; do
+  if cgroup_frozen_pid "$_check_pid"; then
+    log ""
+    log "错误：核心进程 $_check_pid 仍被 Android 后台冻结"
+    hist "桌面启动失败：核心进程被系统冻结"
+    exit 1
+  fi
+done
+if ! chroot $M /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+    DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/runtime-root \
+    timeout 8 xdpyinfo >/dev/null 2>&1; then
+  log ""
+  log "错误：X11 进程存在但没有响应，启动不算完成"
+  hist "桌面启动失败：X11 探活超时"
+  exit 1
+fi
+
+log ""
+log "== 完成  X=$_x kwin=$_k plasma=$_p  X11探活=通过"
 log "现在点开 Termux:X11 就是桌面"
 hist "桌面启动完成"
 ```
@@ -1513,6 +1637,7 @@ body{
 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim);transition:background .2s,box-shadow .2s}
 .dot.running{background:var(--ok);box-shadow:0 0 10px rgba(74,222,128,.75)}
 .dot.frozen{background:var(--acc);box-shadow:0 0 10px rgba(58,209,255,.75)}
+.dot.extfrozen{background:var(--bad);box-shadow:0 0 10px rgba(255,95,95,.6)}
 .dot.half{background:var(--warn);box-shadow:0 0 10px rgba(255,180,58,.6)}
 .dot.stopped{background:#48525c}
 .dot.lost{background:var(--bad);box-shadow:0 0 10px rgba(255,95,95,.6)}
@@ -1740,6 +1865,7 @@ function parse(out){
 var ST = {
   running:['运行中','桌面已就绪，点开 Termux:X11 就是桌面'],
   frozen :['已挂起','CPU 已归零，点「解冻」恢复'],
+  extfrozen:['被系统冻结','核心进程被 App 后台冻结连坐，点「启动桌面」迁移恢复'],
   half   :['半启动','X 起着但桌面没拉起来，点「启动桌面」补上'],
   stopped:['未运行','全部停止，点「启动桌面」开始']
 };
@@ -2004,9 +2130,9 @@ boot();
 - `paint()` 读的字段名（`state` / `task` / `mounts` / `disk` / `mem` / `swap` / `audioFollow` / `gpu`）必须和 a7.5 的 `status.sh` 输出一致；`refresh()` 拿不到 `debug=1` 就判成无响应。改一边必须改另一边。
 - 复选框提交期间靠 `followBusy` 挡住 2 秒一次的轮询，否则用户刚点的状态会被覆盖回去。状态文件是 `$STATE/audio.follow`（见 b11.4）。
 
-### a7.7 WebUI 四个必须当真的坑
+### a7.7 WebUI 五个必须当真的坑
 
-这四个每一个都真实咬过一次，症状都很像「界面卡死/按钮没反应」，但根因完全不同。
+这五个每一个都真实咬过一次，症状都很像「界面卡死/按钮没反应」，但根因完全不同。
 
 **① status.sh 必须毫秒级，绝对不能 chroot。**
 
@@ -2050,6 +2176,103 @@ r "===== Vulkan ====="            # 报 fc: history functions not available
 
 Android 的 `/system/bin/sh` 是 mksh，内置 `alias r='fc -e -'`。别名在解析阶段就替换，函数定义被绕过，而且**不报错只是日志里那行凭空消失**。函数名一律用有意义的词：`emit` / `say` / `logit` / `note`。
 
+**⑤ 从 WebUI 拉起的进程会继承 KernelSU 的 cgroup，App 退后台时整组被冻。**
+
+这是最阴的一条：**管理器显示一切正常，实际整个容器已经不动了**。
+
+症状：
+
+```text
+status.sh  →  state=running，PID 全都在
+点开 Termux:X11  →  黑屏或一直连不上
+chroot ... xdpyinfo  →  超时
+```
+
+取证三步：
+
+```sh
+# 1. 看内核里它卡在哪
+for p in <X server> <kwin> <plasmashell>; do cat /proc/$p/wchan; done
+#    被 cgroup freezer 冻住时是 do_freezer_trap
+
+# 2. 看它在哪个 cgroup（/uid_XXXXX/pid_YYYY 就是某个 App 的）
+awk -F: '$1==0{print $3}' /proc/$p/cgroup
+
+# 3. 看那个 cgroup 的冻结位
+cat /sys/fs/cgroup<上面那个路径>/cgroup.freeze     # 1 = 冻着
+```
+
+原因：`ksu.exec` 起的 shell 继承了 KernelSU 管理器主进程的 v2 cgroup。之后不管怎么折腾：
+
+- `setsid` 只改会话和控制终端
+- 父进程退出、被 init 收养只改 PPID
+- uid=0 只改权限
+
+**cgroup 归属一次都不会变。** 安卓冻结是按 cgroup 成员冻结的，跟进程树、UID 都无关。于是 KernelSU 一进后台，容器里所有进程陪葬。
+
+实测数据点：容器进程 `PPID=1`、`cgroup=/uid_10396/pid_10868`、`cgroup.freeze=1`，三件事同时成立。
+
+修法（代码在 a7.4，接线在 a7.5）：
+
+1. `lib.sh` 里 `escape_app_cgroup`，所有任务入口 source 时就把自己迁到根 cgroup，之后 fork 出来的都在根上。
+2. `start.sh` 里 `adopt_chroot_cgroup`，救出补丁生效前遗留的存量进程。
+3. `status.sh` 报 `extfrozen`，别把「被系统冻结」和「管理器挂起」混成一个状态。
+4. 启动收尾加三层门槛：三个 PID 都在 → 没被冻结 → `xdpyinfo` 有响应。
+
+验证（这条最能说明问题）：
+
+```sh
+# 把自己放进 KernelSU 的 App cgroup，再跑启动脚本
+sh -c 'echo $$ > /sys/fs/cgroup/uid_10396/cgroup.procs; sh /data/adb/modules/chroot_manager/bin/tasks/start.sh'
+# 起来后逐个查，期望全是 cgroup=/
+for p in $(pgrep -f 'termux-x11 [:]0') $(pgrep -x kwin_x11 plasmashell); do
+  echo "$p $(awk -F: '$1==0{print $3}' /proc/$p/cgroup)"
+done
+```
+
+**这不是 chroot 独有的。** 任何「KSU WebUI + 常驻进程」的模块都会中。同一台机器上的 `rxi_n12t_control` 就栽在同一个坑里，而且更严重：它的 `launcherd` 是全局队列执行器，冻结后仍被判为「活着」，既不重启也不消费队列，所有按钮都返回「已提交」然后永远没有下文。**进程存在不等于能干活，这条判断以后要写进所有守护的健康检查里。**
+
+### a7.7b 附：两个 sh 层面的静默陷阱
+
+和上面五个没有因果关系，但排查时极容易被当成同一类故障。
+
+**一、`trap 'handler' INT TERM` 执行完会继续跑，不是退出。**
+
+```sh
+# 错误：收到 SIGTERM 后 handler 跑完，脚本从 sleep 后面接着执行
+trap 'rm -rf "$LOCK"' EXIT INT TERM
+
+# 正确：信号要显式 exit，再让 EXIT trap 收尾
+trap 'release_lock' EXIT
+trap 'exit 143' INT TERM
+```
+
+实测后果：老实例收到 SIGTERM 纹丝不动，还占着资源继续循环。重启脚本以为杀掉了，其实没有。
+
+**二、退出时无条件删锁，会把接班实例的锁一起删掉。**
+
+```sh
+# 错误：老实例慢半拍退出时，锁可能已经属于新实例
+trap 'rm -rf "$LOCK"; rm -f "$STATE/daemon.pid"' EXIT
+
+# 正确：只清自己的
+release_lock() {
+  _h=$(cat "$LOCK/pid" 2>/dev/null | tr -d ' \r\n')
+  [ "$_h" = "$$" ] && rm -rf "$LOCK" 2>/dev/null
+  _pf=$(cat "$STATE/daemon.pid" 2>/dev/null | tr -d ' \r\n')
+  [ "$_pf" = "$$" ] && rm -f "$STATE/daemon.pid" 2>/dev/null
+}
+```
+
+实测后果：出现两个守护同时轮询同一个队列，同一个请求被执行两遍。启动类动作会重复拉起进程，表现为端口被占、日志交错。
+
+判断有没有中招：
+
+```sh
+ps -A -o PID,ARGS | grep '[d]aemon\.sh' | wc -l    # 必须是 1
+cat $STATE/daemon.lock/pid                        # 必须等于 pid 文件里的那个
+```
+
 ### a7.8 验收
 
 ```sh
@@ -2064,6 +2287,13 @@ sh $M/bin/tasks/suspend.sh ; sh $M/bin/tasks/suspend.sh
 sh $M/bin/tasks/gpu.sh ; sleep 15 ; sh $M/bin/tasks/log.sh gpu
 sh $M/bin/tasks/restart.sh ; sleep 30 ; sh $M/bin/tasks/status.sh
 sh $M/bin/tasks/stop.sh ; sleep 10 ; sh $M/bin/tasks/status.sh
+
+# cgroup 归属（a7.7 第⑤条）：从 App 的 cgroup 里起一遍，检查有没有脱干净
+sh -c 'echo $$ > /sys/fs/cgroup/uid_10396/cgroup.procs; sh '"$M"'/bin/tasks/start.sh'
+sleep 25
+for p in $(pgrep -f 'termux-x11 [:]0') $(pgrep -x kwin_x11 plasmashell); do
+  echo "$p $(awk -F: '$1==0{print $3}' /proc/$p/cgroup)"   # 期望全是 /
+done
 ```
 
 正常的 status 输出：
@@ -2081,10 +2311,13 @@ disk=21G
 diskpct=98%
 mem=8.7
 swap=1.0
+externalFreeze=0
 debug=1
 ```
 
-`state` 四种：`running`（桌面活着）、`frozen`（挂起中）、`half`（X 起着但桌面没拉起）、`stopped`（全停）。
+`state` 五种：`running`（桌面活着）、`frozen`（管理器挂起中）、`extfrozen`（被安卓后台冻结）、`half`（X 起着但桌面没拉起）、`stopped`（全停）。
+
+`externalFreeze=1` 时即使 `state` 是 `running` 也不能信，那是进程还在但被冻住的假活。
 
 然后进管理器点模块卡片的 `<> 打开`，能看到界面并操作，才算完。
 
@@ -3171,6 +3404,10 @@ exec /opt/dotnet/dotnet App.dll
 ```
 
 ## b10：常驻服务与守护
+
+这一节的守护进程也逃不掉 a7.7 第⑤条：**谁拉起它，它就继承谁的 cgroup**。从 WebUI 直接起，App 一进后台就被冻；走 a7 的 `start.sh` 起，因为那份脚本已经把自己迁到根 cgroup，守护天然安全。手工在 root shell 里起也在根上，没问题。
+
+判断方法只有一句：`awk -F: '$1==0{print $3}' /proc/<pid>/cgroup`，期望是 `/`。
 
 ```bash
 #!/bin/bash
