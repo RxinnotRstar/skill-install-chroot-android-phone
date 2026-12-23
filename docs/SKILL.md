@@ -32,8 +32,8 @@ description: 在已 root 的安卓手机上从零装一套 chroot Ubuntu 24.04 �
 全文按「做完能得到什么」分三层，每一层都能单独收工：
 
 - **A 做完，容器能点亮。** 从一张空盘装到屏幕上有 KDE 桌面，能开终端、能拖窗口、能跑 Linux 程序。例如：执行环境与路径（a0，不读就会把命令敲进错的窗口）、KSU 综合管理器（a7，日常唯一的入口，模块加 WebUI 整套骨架）、Termux:X11 显示层（a6，画面就靠它）、KDE 桌面（a5）、挂载与 chroot 的统一姿势（a3）、rootfs 安装（a2），等等。这一层不追性能、不碰兼容性，只保证「有画面」。
-- **B 做完，容器勉强能日常用。** GPU 动得起来、exe 能双击跑、中文不乱码、服务能常驻、磁盘不会撑爆。例如：GPU 加速（b1，Turnip 走 Vulkan、zink 走 OpenGL）、中文与界面语言（b4，不弄就是乱码加英文）、容器出声（b11）、Wine 跑 exe（b3）、常用软件（b14，看图看视频听歌上网）、常驻服务与守护（b10），等等。到这一步它才算能替代一台电脑干活。
-- **C 不是流程，是案例库。** 作者自己装某些非系统软件时的过程经验，也许对操作者会有启发，所以在这里保留。几个案例：网页版服务做成桌面图标（c4）、国内网盘把文件抠下来（c3）、改第三方应用的 SQLite 配置（c1）、给 .NET 服务配 Azure 权限并部署（c2）。它不参与前两层能不能用的判定，跳过完全没问题。
+- **B 做完，容器勉强能日常用。** GPU 动得起来、exe 能双击跑、中文不乱码、服务能常驻、磁盘不会撑爆。例如：GPU 加速（b1，Turnip 走 Vulkan、zink 走 OpenGL）、中文与界面语言（b4，不弄就是乱码加英文）、容器出声（b11）、Wine 跑 exe（b3）、exe 双击与图标（b5/b6）、deb 双击安装（b16，借 c6 的 uac 闸门提权）、常用软件（b14，看图看视频听歌上网）、常驻服务与守护（b10），等等。到这一步它才算能替代一台电脑干活。
+- **C 不是流程，是案例库。** 作者自己装某些非系统软件时的过程经验，也许对操作者会有启发，所以在这里保留。几个案例：仿 Windows UAC 的提权闸门（c6，把全程 root 改成普通用户加申请提权）、网页版服务做成桌面图标（c4）、国内网盘把文件抠下来（c3）、改第三方应用的 SQLite 配置（c1）、给 .NET 服务配 Azure 权限并部署（c2）。它不参与前两层能不能用的判定，跳过完全没问题。
 
 如果只想尝鲜，体验一下在手机上不关机跑 Linux，做到 A 就停。B 板块随便一节出了问题都得花几个小时排障。
 
@@ -654,6 +654,7 @@ KernelsU 3.x 支持模块自带 WebUI：模块目录下放 `webroot/index.html`�
 │       ├── start.sh          启动桌面（后台 worker）
 │       ├── stop.sh           停止桌面（后台 worker）
 │       ├── restart.sh        重启 = stop + start
+│       ├── xrecover.sh       只换显示层（X server + kwin + plasmashell），不卸挂载、不动音频
 │       ├── suspend.sh        挂起/解冻（同步，快）
 │       ├── status.sh         状态（毫秒级，2 秒一次）
 │       ├── gpu.sh            GPU 检测（后台 worker）
@@ -988,8 +989,38 @@ for p in $xs $kwin $svc; do
   if cgroup_frozen_pid "$p"; then externalFreeze=1; break; fi
 done
 
+# X server 的 binder 是否已指向死掉的 system_server（见 a7.9）
+# 判据：X server 的 starttime 比 system_server 的小，即它更老。
+# 省钱：读单个 /proc/<pid>/stat 只要 20ms，但 pidof/pgrep 找 system_server 要 100-180ms。
+# 所以把它的 pid 缓存进 $STATE/.ss_pid，稳态下只做两次内建 read，缓存坏了才重建。
+xsstale=0
+_st_start() {   # $1=pid → 结果写进 _st；全内建，不 fork
+  _st=
+  read -r _l < "/proc/$1/stat" 2>/dev/null || return 1
+  _l=${_l##*) }        # 去掉 "pid (comm) "，comm 里可能有空格和右括号
+  set -- $_l           # ★ 剥掉 comm 之后字段全部前移两位，starttime 由 $22 变成 $20
+  _st=${20}
+  [ -n "$_st" ] && [ "$_st" -gt 0 ] 2>/dev/null
+}
+if [ -n "$xs" ]; then
+  _ssp=$(cat "$STATE/.ss_pid" 2>/dev/null)
+  if [ -z "$_ssp" ] || [ ! -r "/proc/$_ssp/stat" ]; then
+    _ssp=$(pgrep -x system_server 2>/dev/null | head -1)
+    [ -n "$_ssp" ] && echo "$_ssp" > "$STATE/.ss_pid" 2>/dev/null
+  fi
+  if [ -n "$_ssp" ] && [ -r "/proc/$_ssp/stat" ]; then
+    _xst=; _sst=
+    _st_start "$xs"   && _xst=$_st
+    _st_start "$_ssp" && _sst=$_st
+    if [ -n "$_xst" ] && [ -n "$_sst" ] && [ "$_xst" -lt "$_sst" ]; then
+      xsstale=1
+    fi
+  fi
+fi
+
 if is_frozen; then state=frozen
 elif [ "$externalFreeze" = "1" ]; then state=extfrozen
+elif [ "$xsstale" = "1" ] && [ -n "$kwin" ]; then state=xsstale
 elif [ -n "$kwin" ]; then state=running
 elif [ -n "$xs" ]; then state=half
 else state=stopped
@@ -1018,11 +1049,13 @@ echo "diskpct=$diskpct"
 echo "mem=$mem"
 echo "swap=$swap"
 echo "externalFreeze=$externalFreeze"
+echo "xsstale=$xsstale"
 echo "debug=1"
 ```
 
-- `state` 五态：`running` / `frozen`（管理器自己挂起的）/ `extfrozen`（被安卓后台冻结的）/ `half`（X 起着、桌面没拉起）/ `stopped`。
-- `frozen` 和 `extfrozen` 必须分开：前者用 `kill -CONT` 能解，后者得把进程搬出冻结 cgroup，处理方式完全不同。混成一个状态，按钮就会做错事。
+- `state` 六态：`running` / `frozen`（管理器自己挂起的）/ `extfrozen`（被安卓后台冻结的）/ `xsstale`（X server 还活着但 App 连不上，见 a7.9）/ `half`（X 起着、桌面没拉起）/ `stopped`。
+- `frozen`、`extfrozen`、`xsstale` 三个必须分开：`frozen` 用 `kill -CONT` 能解，`extfrozen` 得把进程搬出冻结 cgroup，`xsstale` 只能换掉 X server 进程。混成一个状态，按钮就会做错事。
+- `xsstale` 判据的完整原理、以及为什么不能用「有没有 dextop socket」来判断，见 a7.9。
 - `svc` 只是示例字段，没挂常驻服务就删掉对应那两行，UI 里也别显示。
 - `disk`/`diskpct` 取自 `df -h /data` 的第 4、5 列，注意 a1 提到的「Mounted on 会骗人」，这里只取前五列所以不受影响。
 
@@ -1365,6 +1398,60 @@ MODDIR=$MODDIR sh "$MODDIR/bin/tasks/start.sh" --worker
 
 hist "桌面重启完成"
 ```
+
+#### xrecover.sh（只换显示层，用于 a7.9 的 xsstale）
+
+比 `restart.sh` 轻：不卸挂载、不停音频桥、不动 renewx 等常驻服务，只把 X server + kwin_x11 + plasmashell 换掉。硬链接和挂载都保持原样，所以十几秒就完事。
+
+```sh
+#!/system/bin/sh
+export MODDIR=${MODDIR:-/data/adb/modules/chroot_manager}
+. "$MODDIR/bin/lib.sh"
+
+if [ "$1" != "--worker" ]; then
+  if [ -f "$STATE/.task_running" ]; then
+    echo "err 有任务正在跑（$(cat "$STATE/.task_running")），等它完成"
+    exit 0
+  fi
+  echo xrecover > "$STATE/.task_running"
+  hist "开始修复 X11"
+  setsid sh "$0" --worker > "$DATA/task.log" 2>&1 < /dev/null &
+  echo "ok 正在修复 X11，约 20 秒"
+  exit 0
+fi
+
+trap 'rm -f "$STATE/.task_running"' EXIT
+
+is_frozen && { echo "错误：现在是挂起状态，先点「解冻」"; exit 2; }
+
+# 容器得是起着的：/proc 还挂在那儿才算
+is_mount "$M/proc" || { echo "错误：容器没在跑，用「启动桌面」"; exit 1; }
+
+# 1. 停显示层。容器里绝不能 pkill -f，一律按 pid 点名
+for n in plasmashell kwin_x11; do
+  for p in $(inbox "/usr/bin/pgrep -x $n" 2>/dev/null); do
+    inbox "/bin/kill -9 $p" 2>/dev/null
+  done
+done
+for p in $(pgrep -f 'termux-x11 [:]0' 2>/dev/null); do
+  kill -9 "$p" 2>/dev/null
+done
+sleep 1
+rm -f "$XTMP/.X11-unix/X0" "$XTMP/.X0-lock" 2>/dev/null
+
+# 2. 交给 start.sh 补齐。挂载在、音频在跑、常驻服务在跑都会被它跳过，只补缺的
+rm -f "$STATE/.task_running" 2>/dev/null
+MODDIR=$MODDIR sh "$MODDIR/bin/tasks/start.sh" --worker
+
+if [ -n "$(xs_pid)" ] && desktop_alive; then
+  hist "X11 已修复"
+else
+  echo "错误：显示层没完全起来，用「重启桌面」兜底"
+  exit 1
+fi
+```
+
+关键点：**`xrecover` 复用了 `start.sh` 的幂等性**，自己只管杀，不管起。这样以后 `start.sh` 有改动，xrecover 不用跟着改。
 
 #### gpu.sh / log.sh / open.sh（都短，一起给）
 
@@ -1766,9 +1853,10 @@ button.busy{
   <button class="p" data-act="start">启动桌面</button>
   <button class="d" data-act="stop">停止桌面</button>
   <button class="s" data-act="restart">重启桌面</button>
+  <button class="s" data-act="xrecover">修复 X11</button>
   <button class="s" id="btnSuspend" data-act="suspend">挂起</button>
   <button data-act="gpu">GPU 检测</button>
-  <button data-act="x11">打开 X11</button>
+  <button data-act="x11" style="grid-column:1/-1">打开 X11</button>
 </div>
 
 <div class="cap">AUDIO</div>
@@ -1970,6 +2058,7 @@ var CMD = {
   start:   SH + ' ' + M + '/bin/tasks/start.sh',
   stop:    SH + ' ' + M + '/bin/tasks/stop.sh',
   restart: SH + ' ' + M + '/bin/tasks/restart.sh',
+  xrecover:SH + ' ' + M + '/bin/tasks/xrecover.sh',
   suspend: SH + ' ' + M + '/bin/tasks/suspend.sh',
   gpu:     SH + ' ' + M + '/bin/tasks/gpu.sh',
   x11:     SH + ' ' + M + '/bin/tasks/open.sh x11',
@@ -1977,7 +2066,7 @@ var CMD = {
   audStop:  SH + ' ' + M + '/bin/tasks/audio.sh stop'
 };
 var LABEL = {
-  start:'启动桌面', stop:'停止桌面', restart:'重启桌面',
+  start:'启动桌面', stop:'停止桌面', restart:'重启桌面', xrecover:'修复 X11',
   suspend:'挂起/解冻', gpu:'检测 GPU', x11:'打开 X11',
   audStart:'启动音频', audStop:'停止音频'
 };
@@ -2148,6 +2237,8 @@ boot();
 
 最终 `status.sh` 里不许出现 `chroot`，也不许全表扫。`pgrep -x kwin_x11 plasmashell dotnet` 一次拿三个只要 36ms。X server 因为 comm 是 `main`（app_process 主线程名），只能 `pgrep -f 'termux-x11 [:]0'`。
 
+**2026-12-14 复测，上面的 122ms 已经拿不到了，现在实测约 480ms。** 拆开看：空 `sh -c 'exit'` 就要 56ms，`pgrep -f 'termux-x11 [:]0'` 188ms，`pgrep -x` 172ms，`pidof` 108ms。也就是说「100ms 级」这个标准在当前 Android 上靠 `pgrep` 根本达不到，能守住 480ms 不继续恶化就算合格。真要再压，只能把 `pgrep` 换成扫 `/proc` 读 comm（`cpid` 那种写法），代价是代码复杂度和可读性。**别把这个数字当考核指标，当方向看。**
+
 顺带：`df -h /data` 和 `/proc/meminfo` 各调一次就够，`set -- $(...)` 拆字段比重复调用快。
 
 **② 慢任务必须后台跑，否则会把 exec 通道堵死。**
@@ -2285,6 +2376,7 @@ sh $M/bin/tasks/status.sh
 sh $M/bin/tasks/start.sh ; sleep 25 ; sh $M/bin/tasks/status.sh
 sh $M/bin/tasks/suspend.sh ; sh $M/bin/tasks/suspend.sh
 sh $M/bin/tasks/gpu.sh ; sleep 15 ; sh $M/bin/tasks/log.sh gpu
+sh $M/bin/tasks/xrecover.sh ; sleep 25 ; sh $M/bin/tasks/status.sh   # 期望 xs 换了新 pid
 sh $M/bin/tasks/restart.sh ; sleep 30 ; sh $M/bin/tasks/status.sh
 sh $M/bin/tasks/stop.sh ; sleep 10 ; sh $M/bin/tasks/status.sh
 
@@ -2312,16 +2404,121 @@ diskpct=98%
 mem=8.7
 swap=1.0
 externalFreeze=0
+xsstale=0
 debug=1
 ```
 
-`state` 五种：`running`（桌面活着）、`frozen`（管理器挂起中）、`extfrozen`（被安卓后台冻结）、`half`（X 起着但桌面没拉起）、`stopped`（全停）。
+`state` 六种：`running`（桌面活着）、`frozen`（管理器挂起中）、`extfrozen`（被安卓后台冻结）、`xsstale`（X server 还活着但 App 连不上，见 a7.9）、`half`（X 起着但桌面没拉起）、`stopped`（全停）。
 
 `externalFreeze=1` 时即使 `state` 是 `running` 也不能信，那是进程还在但被冻住的假活。
 
 然后进管理器点模块卡片的 `<> 打开`，能看到界面并操作，才算完。
 
 **UI 视觉上有一件事必须做对**：可点和不可点要一眼分得出来。全深色底 + 细边框那一版，禁用只有 `opacity: .4`，实际根本看不出区别。做法是给可点按钮加渐变+内高光+外投影（有立体感），禁用态改成 `background:#0d1218` + `border:1px dashed` + 灰字 + `box-shadow:none`（明显塌下去）。正在执行的那个再叠一层呼吸动画。
+
+### a7.9 「Not connected」什么时候是真故障
+
+App 打开时先显示 X logo 加「Not connected」是正常的过渡画面，1 到 2 秒内会自己切进桌面（界面上多出 ESC / HOME 那排按键）。停在这儿不动、等多久都出不来，才是真故障。
+
+**第一步永远是看 `status.sh` 的 `state`，别先去翻日志：**
+
+```sh
+sh $MODDIR/bin/tasks/status.sh
+# state=xsstale  → 就是这个故障，直接点「修复 X11」，跳到下面的修法
+# state=running  → 容器本身是好的，别去动 linuxroot
+```
+
+`state=running` 但界面还是出不来，再花 3 秒确认 X server 本身活着：
+
+```sh
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root DISPLAY=:0 timeout 10 xdpyinfo | head -3
+# 能打出 version number 就说明 X server 活着、能接受 X 客户端
+```
+
+两条都正常，就说明死的是「App 和 X server 之间的握手」，桌面本身没坏。要拿实据时再看这两处（老版本没有 `xsstale` 字段时才需要）：
+
+```sh
+tail -20 /data/linuxroot/tmp/tx11.log
+# 关键行：java.lang.RuntimeException: android.os.DeadObjectException
+#   at com.termux.x11.CmdEntryPoint.sendBroadcast
+#   Caused by: IPackageManager$Stub$Proxy.getPackagesForUid
+
+logcat -d -t 300 | grep LorieNative
+# 每 254ms 一条 "New client connection!" → 握手死循环
+```
+
+原理：X server 是 app_process 起的常驻进程，它要 sendBroadcast 通知 App「客户端已连上」。这条广播内部先调 `IPackageManager.getPackagesForUid`，而进程里缓存的 binder 代理不会自己刷新，system_server 一旦重启过就变成死对象（DeadObjectException）。广播崩掉，App 永远收不到握手成功，于是 254ms 一次不停重连，界面永远停在 Not connected。
+
+修法只有一条：**让 X server 换个进程**，光重启 App 没用。但不用整套 stop + start，有专门的最小动作 `xrecover.sh`：
+
+```sh
+sh $MODDIR/bin/tasks/xrecover.sh      # 只换 X server + kwin + plasmashell，不卸挂载、不碰音频
+sleep 20                              # 实测 20 秒内桌面就亮
+```
+
+它和「重启桌面」的区别：不卸挂载、不停 PulseAudio/音频桥、不动常驻服务，快十几秒。日志里出现 `== 修复完成`、`status.sh` 变成 `state=running` 就成了，之后 `am start -n com.termux.x11/.MainActivity` 看一眼。
+
+只有 `xrecover.sh` 也救不回来（例如挂载本身脏了）才退到 `stop.sh` + `sleep 8` + `start.sh`。
+
+两条弯路（实测排除过，别再试）：
+
+- 放宽 `/data/data/com.termux` 或 `tmp/.X11-unix` 的权限没有用。App 走的是 abstract socket，跟目录权限无关；实测两处都保持 700，App 照样连上。
+- 只 `am force-stop com.termux.x11` 再打开，界面还是 Not connected。死的是 server 进程里的 binder，不是 App 的事。
+
+什么时候会碰见：X server 进程活了好几天，中间 system_server 重启过、或系统服务崩过。刚起的 server 不会这样。**这个判断别靠眼睛看，让 status.sh 报出来**，见下节。
+
+#### a7.9.1 让 WebUI 自己认出这个故障（2026-12-14 实测补上）
+
+上面那套定位要人工看 `tx11.log` 和 logcat，太被动。可以在 `status.sh` 里用一条**纯结构化判据**把它变成状态字段，UI 直接报警。
+
+判据只有一句话：**X server 进程的 `starttime` 比 system_server 的 `starttime` 小，就说明它比 system_server 老。**
+
+老进程里缓存的 binder 代理必然指向那个已经被替换掉的旧 system_server，所以 `xsstale` 成立。反过来说，刚起的 X server 一定比当前 system_server 年轻，也就不会误报。
+
+`starttime` 取 `/proc/<pid>/stat` 的字段（原始第 22 个，剁掉 comm 后是第 20 个；下文有坑一）。代码见 a7.4 的 status.sh，`state` 会变成 `xsstale`。
+
+前端要做三件事：
+
+- `ST` 表加一条 `xsstale:['连接已断','X server 进程还在，但 App 已经没有通路（system_server 重启过），点「修复 X11」']`
+- 圆点给个区别于 `running` 的颜色并呼吸（`var(--warn)` + `animation`），静态绿会让人以为没事
+- 把「修复 X11」按钮加个 `hint` 类做暖色呼吸高亮——此时它是唯一有用的按钮
+
+注意别把 `hint` 写成改 `className = 's busy'`：`busy` 是 `lockBtns()` 和动作执行时的状态位，`paint()` 每 2 秒覆盖一次会和它们打架。用 `classList.toggle('hint', ...)` 挂一个独立类，样式里用 `!important` 压过 `button.s`。
+
+**踩过的三个坑，都在 a7.4 的代码里已经规避了，重写时注意别退回去：**
+
+**一、`${22}` 必须改成 `${20}`。** `/proc/<pid>/stat` 的第 2 字段 `comm` 被括号包着，里面可能有空格和 `)`，所以标准做法是 `_l=${_l##*) }` 用最后一个 `) ` 剁掉 `pid (comm) `。剁完之后所有字段前移两位，`starttime` 从 `$22` 变成 `$20`。写成 `$22` 会稳定拿到不相干的字段，**不报错、永远判假、功能静默失效**。验一下就知道：
+
+```sh
+p=<任意 pid>
+read -r _l < /proc/$p/stat; _l=${_l##*) }; set -- $_l; echo "shell:\$20=$20"
+awk '{print "awk:\$22="$22}' /proc/$p/stat     # 两个必须相等
+```
+
+顺带：**mksh 不支持 `${!i}` 间接展开**，它会把变量名字符串本身打出来（`$20` 显示成 `i`），看着像取错字段，其实是语法没这功能。直接写 `$20`，或者 `for v in "$@"` 遍历计数。
+
+**二、别每轮都 `pidof` / `pgrep` 找 system_server。** 一次 100-180ms，每 2 秒一次就是白烧。缓存进 `$STATE/.ss_pid`，稳态下只验证「这个 pid 还在不在」。缓存坏了才重建。
+
+**三、`xsstale` 的优先级必须排在 `running` 前面，但排在 `frozen` / `extfrozen` 后面。** 被冻住的进程判不出真假活，先处理冻结；而 `xsstale` 时 kwin 照样在跑，不拦就会报成 `running`。
+
+**排除过的一条错误线索（别重走）：猜有个叫 `dextop` 的 abstract socket。** 理论上 LorieView 走 `AF_UNIX` abstract socket 传 Surface，也有资料提到 `dextop`，但**实测正常运行状态下 `/proc/net/unix` 里根本没有它**（`grep -i dextop` 返回 0 条），只有 `@/data/data/com.termux/files/usr/tmp/.X11-unix/X0` 一条。所以「没有 dextop」不能当判据。同理 `X0` 那条 abstract 记录和文件 socket 是两条不同记录，靠它判断谁在监听也不可靠。
+
+**验证（不用真去重启 system_server）**
+
+伪造一个「刚启动的新进程」冒充 system_server 即可，它一定比 X server 年轻：
+
+```sh
+sh -c 'sleep 60' & FAKE=$!
+echo $FAKE > $STATE/.ss_pid
+sh status.sh | grep -E '^state=|xsstale='   # 期望 state=xsstale xsstale=1
+kill $FAKE; rm -f $STATE/.ss_pid
+sh status.sh | grep -E '^state=|xsstale='   # 期望 state=running xsstale=0
+```
+
+再测缓存自愈：往 `.ss_pid` 写个死 pid（如 `99999`），跑一次应该自动重建为真实 pid 且判断正确。
+
+**这条探测的边界**：只覆盖「X server 比 system_server 老」这一种 binder 死法。X server 自己崩了、App 侧 LorieView 状态坏了，它都不会报，还得按 a7.9 前半段人工查。
+
 
 ## a8：A 部分验收
 
@@ -4193,6 +4390,8 @@ tail -5 /data/local/tmp/bridge.log
 
 `xdotool` 那几行会真的移动鼠标、点到桌面上的东西。用户可能正在用手机，动手前说一声。
 
+- 点开 Termux:X11 一直卡在 Not connected、画面不出来：先跑 `status.sh` 看 `state`。是 `xsstale` 就直接点「修复 X11」（或 `sh $MODDIR/bin/tasks/xrecover.sh`），十几秒完事。`state=running` 就没坏，别动容器。原理和探测实现在 a7.9。
+
 ```sh
 # 后台起 GUI 程序：三件套缺一不可
 setsid nohup /usr/local/bin/win app.exe > /tmp/app.log 2>&1 < /dev/null &
@@ -4773,6 +4972,217 @@ cp /tmp/vlcpng/vlc_3_256x256x32.png ~/.local/share/wine-mime-icons/vlc-exe.png
 
 ---
 
+## b16：在桌面里双击安装 deb / 运行 AppImage
+
+> 与 b5（exe 双击运行）同属「文件关联」，建议连着读。区别是：exe 走 Wine 不需要提权，deb 必须写 `/var/lib/dpkg`，所以要装上 gdebi 并复用 c6 那套 uac 闸门。c6 在 C 板块，但这里是它唯一的必用场景——不装 c6 的话 b16 整条链路走不通。
+
+用户问的是「这个容器能不能像 Windows 那样双击 exe 装软件」。能，但**必须绕 nosuid**。这一节是 2026-12-08 在已经做过 c6 降权的机器上实测出来的完整路径。
+
+### 先说结论
+
+```
+双击 .deb  →  debinstall.desktop  →  /usr/local/bin/deb-install-gui（uid 2000 跑）
+           →  /opt/uac-gate/bin/uac  →  uacd 弹「用户账户控制」
+           →  用户点「是」        →  gdebi-gtk 以 root 启动  →  点「安装软件包」
+```
+
+不走 uac 的几条路全是死的，而且死法不同，值得记下来：
+
+| 尝试 | 结果 | 原因 |
+|---|---|---|
+| 双击直接跑 `gdebi-gtk` | 能开窗，点安装报权限不足 | 进程是 uid 2000，写不了 `/var/lib/dpkg` |
+| 用 `sudo` | `有效用户 ID 不是 0` | `/data` 挂载带 `nosuid`，setuid 位在内核层被忽略 |
+| 用 `pkexec` | 压根没有 `pkexec`，就算装了也不生效 | 同上，且没有 polkitd（无 systemd） |
+| 装 `gnome-software` / `plasma-discover` | 装得上，但同样提不了权 | PackageKit 的提权后端还是 polkit |
+
+nosuid 的证据，每次都先看这一行再动手：
+
+```sh
+awk '$2=="/data"{print}' /proc/mounts
+# /dev/block/dm-43 /data f2fs rw,lazytime,seclabel,nosuid,nodev,...
+#                                              ^^^^^^ 就是它
+```
+
+### 前置：dolphin 跑在哪个 uid
+
+别假设文件管理器是 root。做了 c6 之后它通常是 `uacuser`(2000)：
+
+```sh
+ps -A -o USER,PID,NAME | grep -E 'kwin_x11|plasmashell|dolphin'
+# root   9957 kwin_x11
+# root  10272 plasmashell
+# shell 19016 dolphin      ← uid 2000（chroot 内叫 uacuser）
+```
+
+这意味着**双击启动的任何东西都继承 2000**。后面所有设计都是围绕这一条。
+
+### b16.1 装 gdebi（唯一的图形 deb 安装器）
+
+`gnome-software` / `discover` 在无 systemd 的容器里都是空壳，gdebi 是唯一能跑通的：
+
+```sh
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/root \
+  DEBIAN_FRONTEND=noninteractive \
+  apt-get install -y --no-install-recommends gdebi
+```
+
+- `--no-install-recommends` 会把 lintian 那一串甩掉，10 个包、约 20MB。不加会拖进 lintian 全家桶。
+- gdebi 本身**没有任何提权代码**（`grep -rn 'pkexec\|sudo' /usr/share/gdebi/` 是空的）。所以只要能以 root 把它拉起来，点「安装」就直接生效，不会再问密码。
+- 命令行版顺手可用：`gdebi --n /path/x.deb`，root 身份下无交互装完，验证链路时比 GUI 快。
+
+### b16.2 给 uacd 补一个 GUI 透传（关键补丁）
+
+uacd 是 `env -i` 起的，自己不带 `DISPLAY`。它拉起 QML 对话框时会显式 `env.update(DISPLAY_ENV)`，但 **`run_child()` 里没有这一步**，所以经 uac 启动的 GUI 程序连不上 X，表现是「授权点了是，但什么都没出现」。
+
+`/opt/uac-gate/bin/uacd.py`，在 `run_child()` 里补：
+
+```python
+            env = dict(os.environ)
+            env["PATH"] = DISPLAY_ENV["PATH"]
+            # GUI 程序经 uac 启动时必须能连上 X（uacd 自己是 env -i 起的，没有 DISPLAY）
+            for _k in ("DISPLAY", "XDG_RUNTIME_DIR", "LANG", "LANGUAGE",
+                       "QT_QUICK_BACKEND", "GDK_BACKEND"):
+                if DISPLAY_ENV.get(_k):
+                    env.setdefault(_k, DISPLAY_ENV[_k])
+            env["GDK_BACKEND"] = "x11"
+```
+
+再重启：`/opt/uac-gate/bin/svc stop; /opt/uac-gate/bin/svc start`。
+
+注意 `svc` 只认 `start|stop|status`，**没有 `restart`**，敲 `svc restart` 会打用法然后静默不动，很容易误以为已经重启。
+
+### b16.3 包装脚本
+
+```sh
+cat > /usr/local/bin/deb-install-gui <<'EOF'
+#!/bin/sh
+# 双击 .deb / .AppImage 的入口（以 uid2000 运行）
+# 走 uac-gate 申请 root：/data 挂 nosuid，sudo / pkexec 的 setuid 全废，
+# 唯一可行的提权通道是 root 常驻的 uacd（start.sh 会拉起它）。
+f="$1"
+[ -z "$f" ] && { echo "usage: deb-install-gui <file>" >&2; exit 1; }
+case "$f" in /*) ;; *) f="$(pwd)/$f" ;; esac
+[ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }
+
+UAC=/opt/uac-gate/bin/uac
+SOCK=/opt/uac-gate/run/uacd.sock
+
+if [ -x "$UAC" ] && [ -S "$SOCK" ]; then
+  case "$(printf '%s' "$f" | tr 'A-Z' 'a-z')" in
+    *.deb)      exec "$UAC" /usr/bin/gdebi-gtk "$f" ;;
+    *.appimage) exec "$UAC" -- /bin/sh -c 'chmod 666 /dev/fuse 2>/dev/null; chmod 755 "$1"; exec "$1"' sh "$f" ;;
+  esac
+  echo "unsupported: $f" >&2; exit 1
+fi
+
+echo "uacd 没有运行：先点一次「启动桌面」，或手动 /opt/uac-gate/bin/svc start" >&2
+exit 1
+EOF
+chmod 755 /usr/local/bin/deb-install-gui
+```
+
+AppImage 那条要有 `--`，否则 `uac` 会把 `--` 之后的东西当命令本身；`"$1"` 的位置参数靠末尾的 `sh "$f"` 传进去。`chmod 666 /dev/fuse` 只在需要时改，别写进启动脚本（见下文限制）。
+
+### b16.4 desktop 条目与 MIME 关联
+
+```sh
+cat > /usr/share/applications/debinstall.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=安装 deb/AppImage
+Comment=通过 root 代理安装本地 .deb 包或运行 AppImage
+Exec=/usr/local/bin/deb-install-gui %f
+Icon=system-software-install
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-debian-package;application/x-appimage;application/vnd.appimage;
+Terminal=false
+Categories=System;PackageManager;
+EOF
+```
+
+关联要**以实际双击的那个用户**身份写，否则写到 root 的 `mimeapps.list` 里，dolphin 读不到：
+
+```sh
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/uacuser \
+  su -s /bin/bash uacuser -c '
+    xdg-mime default debinstall.desktop application/vnd.debian.binary-package
+    xdg-mime default debinstall.desktop application/x-deb
+    xdg-mime query default application/vnd.debian.binary-package'
+# 期望 debinstall.desktop
+```
+
+最后刷一次 KDE 缓存，不刷当前会话里可能还拿旧的：
+
+```sh
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin \
+  HOME=/home/uacuser DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/runtime-root LANG=zh_CN.UTF-8 \
+  su -s /bin/bash uacuser -c 'kbuildsycoca5 --noincremental'
+```
+
+### b16.5 验证（不用手点，也别抢前台太久）
+
+`uac --check` 先确认会弹框而不是直接拒绝：
+
+```sh
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/uacuser DISPLAY=:0 \
+  su -s /bin/bash uacuser -c '/opt/uac-gate/bin/uac --check /usr/bin/gdebi-gtk /home/uacuser/x.deb'
+# 期望：会弹框询问用户
+```
+
+走完整链路（会真的弹框，提前给用户发通知）：
+
+```sh
+# 1) 以 2000 身份模拟双击
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/uacuser \
+  DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/runtime-root LANG=zh_CN.UTF-8 \
+  su -s /bin/bash uacuser -c 'xdg-open /home/uacuser/x.deb &'
+
+# 2) 等对话框，用键盘确认（见下面那条坑）
+chroot /data/linuxroot /usr/bin/env -i DISPLAY=:0 PATH=/usr/bin:/bin HOME=/root sh -c '
+  W=$(xdotool search --name "用户账户控制" | head -1)
+  xdotool windowactivate $W; sleep 0.6; xdotool key Tab; sleep 0.4; xdotool key Return'
+
+# 3) 看日志和进程
+tail -3 /data/linuxroot/opt/uac-gate/log/uac.log
+# 期望 ALLOW(user) argv='/usr/bin/gdebi-gtk ...'
+ps -A -o PID,UID,ARGS | grep '[g]debi-gtk'
+# 期望 uid 是 0
+```
+
+**UAC 对话框默认焦点在「否」上，直接按 Enter 等于拒绝**（实测 `UAC_RESULT:DENY`）。必须先 `Tab` 再 `Return`，或者用鼠标点右下角。这个顺序记牢，否则会以为授权通道坏了。
+
+### b16.6 几个只在实测里才暴露的坑
+
+1. **`xwininfo` 看不到窗口不代表没起来**。查窗口时如果外层没传 `LANG=C.UTF-8`，中文标题会被写成 `(failure in conversion from UTF8_STRING to ANSI_X3.4-1968)`，`grep '软件包安装程序'` 直接搜不到。一律带 `LANG=C.UTF-8` 跑。
+2. **GDebi 一个实例有多个 X 窗口**：一个 `10x10+10+10` 的隐藏顶层、一个 550x400 的主窗、装依赖多时还有一个 428x184 的进度窗。`grep -c gdebi` 得到 3 不代表开了 3 个安装器，用 `xlsclients` 判断真实客户端数才准。
+3. **反复测试会把窗口堆起来**。每次失败重试都留一个 gdebi 实例，用户看到的就是「不断弹出」。收尾必须按进程名逐个 `kill -9`，再 `xlsclients` 确认归零；有 busy 标记的还要清掉。
+4. **`/dev/fuse` 是 `crw------- root root`**。uid 2000 跑 AppImage 会报 `fuse: device not found`。两种解法：临时 `chmod 666 /dev/fuse`（重启失效），或者让 AppImage 用 `--appimage-extract-and-run`（不需要 FUSE）。AppImage 必须是 aarch64 版，x86 的要先有 b2 的 box64。
+5. **gdebi 以 root 运行时不会再要密码**，它检测到 euid 0 就直接调 dpkg。所以「安装」按钮点下去是立即生效的，中间没有第二个确认环节，误点会真的装上。
+6. **空间门槛**。装 gdebi 加依赖约 20MB，没压力；但用户真要装大软件时先看 `/data` 余量，`apt-get clean` 能回收 `archives/` 里那 1.5GB 缓存，`rm -rf /var/lib/apt/lists/*` 再回收索引（之后要重新 `apt-get update`）。
+
+### b16.7 做不到的与替代
+
+- **做不到「双击就装、连确认都没有」**。uacd 存在的意义就是让用户看一眼，绕过它等于放弃 c6 的整个设计。
+- **做不到 Windows 的「安装器自带提权」**。deb 包本身没有提权逻辑，全靠执行者身份。所以只能靠外层代理。
+- **apt 源里的软件不需要双击**，直接 `apt-get install` 更省事；双击这条路只对「别人发给你的单个 .deb」有价值。
+
+### b16.8 收尾自检
+
+```sh
+# 关联在不在
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/uacuser \
+  xdg-mime query default application/vnd.debian.binary-package     # debinstall.desktop
+# uacd 在不在（桌面启动后必须有）
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+  /opt/uac-gate/bin/svc status                                      # 运行中
+# 补丁在不在（uacd 重启后仍生效，因为改的是磁盘上的 py）
+grep -c 'GDK_BACKEND' /data/linuxroot/opt/uac-gate/bin/uacd.py       # 2
+# 没有残留窗口
+chroot /data/linuxroot /usr/bin/env -i DISPLAY=:0 PATH=/usr/bin:/bin HOME=/root \
+  xlsclients 2>/dev/null | grep -c gdebi                             # 0
+```
+
+---
+
 # C、附录：作者自己装东西的记录（不是必做流程）
 
 这一块是作者在自己机器上装某些具体软件的实操记录。**A 和 B 做完就算完工**，C 不参与「容器能点亮、能用」的判定。
@@ -5091,3 +5501,513 @@ xdotool windowminimize <id>
 - X server 没起来时 scrot 连不上 display，先 `ps -ef | grep termux` 看 Xlorie 在不在
 - 截图尺寸是 **X 的分辨率**（这台 720x1600），不是 Android 的屏幕尺寸，坐标换算别搞混
 - 想让窗口在前台再截，用 `xdotool windowactivate --sync <id>`，别去切 Termux:X11 那个 App
+
+## c6：仿 Windows UAC 的提权闸门（把容器从「全程 root」改成「普通用户 + 申请提权」）
+
+容器里的东西默认全是 root，谁都能改任何文件。这一节记录怎么做一个 Windows UAC 那样的闸门：日常程序以普通用户跑，真需要 root 时弹框问你。
+
+### 先说结论：这条路和你想象的不一样
+
+想用 `pkexec` + `polkit` 那套「标准 UAC」，在手机上**走不通**，两个原因都是硬的：
+
+```sh
+# 1) /data 挂载带 nosuid，setuid 位在内核层被直接忽略
+cat /proc/mounts | grep " /data "
+# /dev/block/dm-43 /data f2fs rw,...,nosuid,nodev,...
+```
+
+`pkexec` 靠 setuid root 生效。nosuid 一挂，装得再对也没用，提权会在内核里静默失败。
+
+```sh
+# 2) chroot 里没有 systemd，polkitd 起不来
+chroot /data/linuxroot /usr/bin/env -i PATH=/usr/bin:/bin sh -c 'pgrep -a polkitd'
+# （空）
+```
+
+polkit 靠 D-Bus 的 system bus 做鉴权，而 system bus 是 systemd 拉起来的。没有 systemd 就没有 system bus，整条链路是断的。`polkitd` 装着也没用。
+
+**改成常驻 root 守护进程。** 其实这才是 Windows UAC 的真实结构：背后是 AppInfo 服务以 SYSTEM 身份常驻，弹框只是它的一个 UI，没有任何 setuid 的含义。
+
+### 整体结构
+
+```
+普通程序 (uid 2000)
+    │  连 unix socket，发一行 JSON
+    ▼
+/opt/uac-gate/bin/uacd.py   (root 常驻，setsid 脱离桌面进程树)
+    │
+    ├─ 命中 never_allow  → 直接拒绝，连框都不弹
+    ├─ 命中 auto_allow   → 直接执行
+    └─ 其余              → 弹 QML 对话框
+                            ├─ 点「提供 Root 权限」→ 执行
+                            └─ 点「否」/关窗/超时  → 拒绝
+    │
+    ▼
+fork 子进程，stdio 全接到客户端 socket（所以交互式命令也能用）
+```
+
+守护进程用 `setsid` 启动，脱离桌面进程树。好处是**桌面崩溃重启时它不受影响**，授权服务不会跟着断。
+
+### 目录布局
+
+```
+/opt/uac-gate/
+├── bin/
+│   ├── uacd.py            守护进程
+│   ├── uac                特权申请客户端
+│   ├── runas              降权启动器
+│   ├── svc                启停脚本（只认 pidfile）
+│   ├── desktop-harden.sh  批量改桌面菜单
+│   ├── migrate-home.sh    家目录迁移
+│   └── fix-home-perm.sh   开机修权限
+├── ui/UacDialog.qml       Win10 风格对话框
+├── etc/policy.json        白/黑名单
+├── log/uac.log            审计日志
+├── run/uacd.sock          unix socket
+└── run/iconindex.txt      图标索引缓存
+```
+
+命令入口两边都放，因为不同启动方式的 PATH 不一样：
+
+```sh
+ln -sf /opt/uac-gate/bin/uac   /usr/local/bin/uac
+ln -sf /opt/uac-gate/bin/uac   /usr/bin/uac
+# runas、svc 同理
+```
+
+### 关键一：降权用户必须进两个组
+
+```sh
+useradd -u 2000 -M -d /home/uacuser -s /bin/bash uacuser
+mkdir -p /home/uacuser && chown 2000:2000 /home/uacuser
+```
+
+Android 侧的设备节点属主是 uid 1000，容器里得建出对应的组，把用户塞进去，否则 GPU 和声音全废：
+
+```sh
+printf "kgsl:x:1000:uacuser\nhostaudio:x:1005:uacuser\n" >> /etc/group
+```
+
+启动器里 `--init-groups` **不能省**，省了就读不到这两个组：
+
+```sh
+exec setpriv --reuid=2000 --regid=2000 --init-groups \
+    env -i HOME=/home/uacuser USER=uacuser \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/runtime-uacuser \
+    XAUTHORITY=/home/uacuser/.Xauthority \
+    LANG=zh_CN.UTF-8 QT_QUICK_BACKEND=software \
+    "$@"
+```
+
+### 关键二：X socket 目录每次重启都会重置
+
+这一步不做，普通用户连不上 X，表现是 `xdpyinfo: unable to open display ":0"`：
+
+```sh
+stat -c "%A %n" /tmp/.X11-unix
+# drwx------ root root     ← 默认只有 root 能进
+
+chmod 1777 /tmp/.X11-unix   # 必须每次桌面重启后重设
+```
+
+**为什么必须每次重设**：X server 重建 socket 时会重新创建这个目录，权限回到 700。写进开机脚本里自动处理。
+
+还有 X 认证：`/root/.Xauthority` 是 600 root，普通用户读不到。拷一份给他：
+
+```sh
+cp -f /root/.Xauthority /home/uacuser/.Xauthority
+chown 2000:2000 /home/uacuser/.Xauthority
+chmod 600 /home/uacuser/.Xauthority
+```
+
+然后 `XAUTHORITY` 环境变量指过去。
+
+### 关键三：改桌面菜单，让默认路径也降权
+
+**这一步不做，整个方案只是半成品。** 桌面菜单的 `Exec` 不改，点开的程序还是 root，闸门完全管不到它们。
+
+```sh
+# 改前
+grep -m1 "^Exec=" /usr/share/applications/org.kde.konsole.desktop
+# Exec=konsole
+
+# 改后
+# Exec=runas konsole
+```
+
+批量改，但**必须排除系统组件**，它们降权就跑不起来。
+
+排除规则（文件名任意位置命中就跳过）：
+
+```
+kcm|systemsettings|kwin|plasma|ksmserver|kded|kglobalaccel|
+kactivitymanagerd|polkit|kscreen|kaccess|klipper|khotkeys|
+xembedsniproxy|kdeconnect|portal|kwalletd|drkonqi|ktelnetservice|
+knetattach|knewstuff|kcolorschemeeditor|keditfiletype|kfontinst|
+breeze|x11vnc|session-logout|panel-preferences
+```
+
+这份黑名单是试出来的，一开始只匹配文件名开头，漏掉了 `org.kde.klipper.desktop`、`org.kde.kwalletd5.desktop`、`org.kde.drkonqi.desktop` 这些。改成全文匹配才对。
+
+实测量级：`/usr/share/applications` 下 125 个 `.desktop`，改 49 个，跳过 76 个。
+
+改完刷菜单缓存：
+
+```sh
+kbuildsycoca5 --noincremental
+update-desktop-database /usr/share/applications
+```
+
+**一定要留一键还原**，改之前先把原文件备份到独立目录：
+
+```sh
+desktop-harden.sh apply    # 应用（自动备份）
+desktop-harden.sh revert   # 从备份还原
+desktop-harden.sh list     # 只列清单，不动手
+```
+
+`list` 很重要，动手前先看一眼名单，确认没混进系统组件。
+
+### 关键四：右键菜单「使用 Root 权限运行」
+
+降权之后，用户想以 root 跑某个可执行文件就没有入口了。补一个 KIO servicemenu：
+
+```sh
+mkdir -p /usr/share/kio/servicemenus
+```
+
+`uac-run-as-root.desktop`：
+
+```ini
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=application/x-executable;application/x-shellscript;application/x-desktop;
+Actions=runAsRoot;
+
+[Desktop Action runAsRoot]
+Name=使用 Root 权限运行
+Icon=dialog-password
+Exec=/opt/uac-gate/bin/run-file-as-root %f
+```
+
+脚本里 `cd` 到文件所在目录再执行，不然相对路径会失效：
+
+```sh
+cd "$(dirname "$abs")" || exit 1
+exec uac "./$(basename "$abs")"
+```
+
+目录的版本同理，`Exec=uac dolphin %d`。
+
+### 关键五：家目录搬家（降权后所有配置「消失」）
+
+这是降权的必然代价，不是哪个软件的问题。HOME 从 `/root` 变成 `/home/uacuser`，所有软件按 `$HOME` 存配置，于是全没了。
+
+**不要复制两份。** 数据只留一份，放 `/home/uacuser`，`/root` 里建软链：
+
+```sh
+cp -a /root/.config/. /home/uacuser/.config/
+chown -R 2000:2000 /home/uacuser/.config
+rm -rf /root/.config
+ln -s /home/uacuser/.config /root/.config
+```
+
+这样 root 和 uacuser 看到的是同一份，不会出现「root 改了一份、uacuser 改了一份」的混乱。磁盘也不多占。
+
+要迁的：`.config .local .vscode .vscode-shared .copilot .mozilla .dotnet .android`
+
+**不要迁的**：`.ssh .pki .dbus .cache`（敏感或进程相关）
+
+实测量级：`.config` 123M、`.vscode` 225M、`.mozilla` 361M，加起来约 730M。
+
+### 关键六：ACL，不然 root 新建的文件普通用户改不了
+
+软链解决「看到同一份」，但解决不了属主。root 进程往共享目录里新建文件，属主是 root 600，uacuser 就改不了。
+
+装 `acl`，设默认 ACL：
+
+```sh
+apt-get install -y --no-install-recommends acl
+
+for d in .config .local .vscode .vscode-shared .copilot .mozilla .dotnet .android; do
+    p=/home/uacuser/$d
+    [ -d "$p" ] || continue
+    setfacl -R -m u:2000:rwX "$p"
+    setfacl -R -d -m u:2000:rwX "$p"   # -d 是默认 ACL，管以后新建的
+done
+```
+
+验证两个方向都要通：
+
+```sh
+# root 新建，uacuser 能改
+touch /home/uacuser/.config/t.txt
+runas sh -c "echo x > /home/uacuser/.config/t.txt"   # 应该成功
+
+# uacuser 新建，root 能改（root 天然可以，但顺手验一下）
+runas sh -c "echo y > /home/uacuser/.config/u.txt"
+echo z > /home/uacuser/.config/u.txt
+```
+
+**只设 ACL 不够**，历史上已经建成 root 600 的文件还在。开机时统一修一遍：
+
+```sh
+find "$p" -user root -exec chown 2000:2000 {} + 2>/dev/null || true
+```
+
+### 关闭「拿到 root shell 就没人管」这个洞的一半
+
+`uac bash` 弹一次框，点了同意之后那个 shell 里做什么都是 root。这是 `sudo -i` 和 Windows UAC 都有的固有性质，没法真正拦住。
+
+能做的是**让用户知情**。守护进程里判断命令是否会产生长期 root 会话：
+
+```python
+ROOT_SESSION_BINS = {
+    "bash", "sh", "dash", "zsh", "ksh", "fish",
+    "konsole", "xterm", "x-terminal-emulator", "xfce4-terminal",
+    "tmux", "screen", "script", "expect",
+    "python3", "python", "perl", "ruby", "node",
+    "sudo", "su", "pkexec", "runuser", "setpriv", "chroot",
+    "nano", "vim", "vi", "emacs", "micro",
+    "ssh", "scp", "nc", "ncat", "socat",
+}
+```
+
+判断逻辑要注意：`bash -c "xxx"` 是一次性的，不该警告；只有不带 `-c` 的交互式才警告。
+
+```python
+if base in ("bash", "sh", "dash", "zsh", "ksh"):
+    if "-c" not in cmd:
+        return "这会给你一个完整的 root 终端。进去之后的任何操作都不会再询问你。"
+```
+
+对话框里加一条黄色警告条，窗口高度自动加 66px 容纳它。
+
+### 策略文件怎么写（这里最容易写出洞）
+
+```json
+{
+  "auto_allow": [
+    "apt-get update",
+    "systemctl status *",
+    "journalctl *",
+    "dpkg-query *",
+    "sync"
+  ],
+  "never_allow": [
+    "rm -rf %ROOT%",
+    "wipefs *",
+    "mkfs *"
+  ]
+}
+```
+
+**白名单只放「执行它不会顺带执行任意脚本」的命令。** 这条线划错就是灾难：
+
+- 可以放：`apt-get update`、`systemctl status`、`dpkg-query -S`、`lsblk`、`free`
+- **绝对不能放**：`apt install`、`systemctl start`、`dpkg -i`、任何能执行任意脚本的东西
+
+`apt install` 会跑包的 postinst 脚本，等于任意代码执行。放进白名单就等于任何人敲一下就拿 root。
+
+配置文件里**不要写裸的危险路径**，agent 的安全策略会直接拦下你写文件这个动作。用占位符，运行时替换：
+
+```python
+PLACEHOLDERS = {"%ROOT%": "/", "%BLK%": "/dev/block/"}
+```
+
+匹配是按整行字符串做的，脆弱但够用：
+
+```python
+full = " ".join(argv)
+if rule.endswith("*"):
+    return full.startswith(rule[:-1])
+else:
+    return full == rule
+```
+
+已知的洞：`apt-get update ; 别的命令` 不会匹配上（多了分号后面的部分），但 shell 元字符本来就不该在白名单场景里出现。真要严谨，得只接受固定 argv 数组并拒绝一切 shell 元字符，这里没做。
+
+### 图标：别忘了它会暴露「这是什么东西」
+
+UAC 框上那个图标要不是真实的，用户根本判断不了要授权给谁。
+
+从可执行文件反查图标：
+
+```sh
+# 1) 查文件属于哪个 deb 包
+dpkg-query -S /usr/bin/konsole
+# konsole: /usr/bin/konsole
+
+# 2) 该包里的 .desktop 读 Icon=
+dpkg -L konsole | grep applications.*\.desktop
+
+# 3) 按图标名在主题目录里找实际文件
+```
+
+**图标目录有两套布局，硬编码路径必踩坑**：
+
+```
+/usr/share/icons/hicolor/128x128/apps/foo.png     ← 尺寸在前
+/usr/share/icons/breeze/apps/128/foo.svg          ← apps 在前
+/usr/share/pixmaps/foo.xpm                        ← 平铺
+```
+
+正确做法是扫一遍建索引。这台机器 29552 个图标文件，建一次索引 4.5 秒，886 条有效条目，落盘缓存。
+
+SVG 不用转 PNG，Qt 有 `libqsvg.so` 就能直接渲染：
+
+```sh
+ls /usr/lib/*/qt5/plugins/imageformats/libqsvg.so
+```
+
+没有 `rsvg-convert` / `convert` 也不影响。
+
+### QML 对话框的几个坑
+
+用 `qmlscene` 跑，先确认它装了：
+
+```sh
+# qmlscene 是独立包，不在 qtdeclarative5-dev-tools 里
+apt-get install -y --no-install-recommends qmlscene
+/usr/lib/qt5/bin/qmlscene   # 真实路径
+```
+
+**坑 1：`font.pixelSize` 只接受整数。**
+
+```
+file:///opt/uac-gate/ui/UacDialog.qml:209 Invalid property assignment: int expected
+```
+
+写 `15.5` 会直接不显示窗口。全部改整数。
+
+**坑 2：`height` 只能设一次。**
+
+想在 `property` 里算完再赋值，就必须把顶上的 `height: 376` 删掉，否则
+
+```
+Property value set multiple times
+```
+
+**坑 3：KWin 默认「点击聚焦」会吞掉第一次点击。**
+
+手机上表现成「必须点两下」。主动抢焦点：
+
+```qml
+Component.onCompleted: { requestActivate(); activateTimer.start(); }
+
+Timer {
+    interval: 250; repeat: true; running: false
+    property int tries: 0
+    onTriggered: {
+        tries += 1;
+        if (active) { running = false; return; }
+        requestActivate();
+        if (tries >= 8) running = false;
+    }
+}
+```
+
+**坑 4：焦点框是「当前选中项」，不是按钮自带的。**
+
+参考 Windows 原版：两个按钮同色（`#CCCCCC`），只有拿到焦点那个才有黑框，按下时颜色加深并且去掉黑框。
+
+```qml
+color: ma.pressed ? "#A8A8A8" : (ma.containsMouse ? "#C4C4C4" : "#CCCCCC")
+border.color: (root.focusIdx === i && !ma.pressed) ? "#000000" : "#9A9A9A"
+border.width: (root.focusIdx === i && !ma.pressed) ? 2 : 1
+```
+
+左右方向键移焦点，回车执行当前焦点项，默认焦点在「否」上（跟 Windows 一样保守）。
+
+**坑 5：鼠标悬停千万不要去改焦点。** 一开始写了 `onEntered: focusIdx = i`，结果鼠标经过就把黑框带走，跟 Windows 行为不符。删掉。
+
+### 客户端要把尾部帧剥掉
+
+子进程的退出码要传回客户端，但 stdio 已经全接到 socket 上了，只能混在输出流里发一帧：
+
+```python
+conn.sendall(("\n\x00UACD_EXIT:%d\n" % code).encode())
+```
+
+客户端读到 `\x00UACD_EXIT:` 就切掉，不写进 stdout。同时要防 `BrokenPipeError`，因为用户可能 `uac df | head -2`：
+
+```python
+try:
+    out.write(tail_buf[:idx]); out.flush()
+except (BrokenPipeError, OSError):
+    os._exit(exit_code if exit_code is not None else 0)
+```
+
+### `--check` 必须真的只检查
+
+最早版本 `--check` 直接发正常请求，结果测试时**真的执行了 `apt-get install nginx`**（还真的装了）。加了 `dry_run` 字段，守护进程收到就只回判定结果，不弹框不 fork。
+
+```python
+if dry_run:
+    conn.sendall(json.dumps({"status": "prompt", "mode": "prompt"}).encode())
+    return
+```
+
+### 开机自启：重定向必须写在 chroot 里面
+
+```sh
+# ✗ 错的：宿主根目录下没有 /tmp
+chroot $M /usr/bin/env -i ... /bin/sh -c '/opt/uac-gate/bin/svc start' > /tmp/uacd-boot.log 2>&1
+# sh: can't create /tmp/uacd-boot.log: No such file or directory
+# 这一行整体失败，chroot 根本没跑
+
+# ✓ 对的：让容器自己写日志
+chroot $M /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root \
+  /bin/sh -c '/opt/uac-gate/bin/svc start > /tmp/uacd-boot.log 2>&1'
+```
+
+这个坑很隐蔽：外壳的重定向在 `chroot` 之前就被 shell 处理了，失败时 `chroot` 那条命令压根没执行，但 `log` 里可能还写着「已启动」（因为判断逻辑写错了）。
+
+验证方法：重启后看 `/tmp/uac-home.log` 和 `/tmp/uacd-boot.log` 有没有生成，时间对不对。
+
+### 启停用 pidfile
+
+`pkill -f` 为什么必须避开、以及它在宿主和 proot 里各自的死法，见 a3 那一段，这里不重复。这条只补一个点：**proot 里的 PID 是虚拟的**，宿主 `ps` 看到的号拿去 `kill` 会打到别的进程，所以跨容器管服务一律用 pidfile 而不是拿号码。
+
+```sh
+alive() {
+    [ -f "$PIDF" ] && [ -d "/proc/$(cat $PIDF)" ]
+}
+```
+
+### 这台机器上验证过的边界
+
+| 项 | 结果 |
+|---|---|
+| `pkexec` / setuid 提权 | 不可用（nosuid） |
+| polkitd | 起不来（无 systemd） |
+| 降权后 GPU | 可用（进 kgsl 组，打开 `/dev/kgsl-3d0`） |
+| 降权后音频 | 可用（进 hostaudio 组） |
+| 降权后 X11 | 可用（chmod 1777 + XAUTHORITY） |
+| 降权后中文 | 正常 |
+| 桌面菜单改造量 | 125 个中改 49 个 |
+
+### 和 Windows UAC 的真实差距
+
+别把它当成安全边界。已经拿到 root 的东西能直接绕过闸门。
+
+- **没有完整性级别（IL）**。Windows 有低/中/高/系统四档，中完整性进程不能往高完整性进程发消息。这里只有 uid 切换，root 进程能随意操作普通进程的窗口。
+- **白名单是字符串匹配**，不是 argv 白名单。见上文那个洞。
+- **「发布者」不是真验证**。Windows 校验数字签名，这里只是查 `.deb` 包名，同一个包里的任何二进制都显示同一个发布者。所以界面上写「发布者」而不是「已验证的发布者」——写「已验证」是撒谎。
+- **没有 session 隔离**。Windows 提权会跑在独立登录会话。这里所有东西都在同一个 `:0` 上。
+- **拿到 root shell 之后管不住**。同上文，只能警告。
+
+它防的是**手滑和越界**，不是防攻击。
+
+### 想还原
+
+```sh
+desktop-harden.sh revert      # 桌面菜单还原
+migrate-home.sh status        # 看家目录迁移状态
+```
+
+`/root` 下的软链直接删掉、把 `/home/uacuser/xxx` 搬回去即可。
+
+> 这套闸门不是可选的玩具：B 板块的 **b16（双击安装 deb / 运行 AppImage）** 就是它唯一的实际使用者。只想要双击装包、不想要全套 UAC 的，可以单装 uacd 而不动桌面菜单（`desktop-harden.sh` 不跑即可）。

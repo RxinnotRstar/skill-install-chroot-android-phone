@@ -10,7 +10,7 @@
 
 ## 怎么用这份东西
 
-主体是 `docs/SKILL.md`，约 4800 行，既是给人看的教程，也是给 AI agent 用的技能文件。
+主体是 `docs/SKILL.md`，约 6000 行，既是给人看的教程，也是给 AI agent 用的技能文件。
 
 - **人**：照着 A 层走，能点亮桌面；再按 B 层一节一节补。每节先写现象，再给唯一有效的办法，最后附「试过、没用」的路子，省得重复踩。C 层是案例库，跳过不影响使用。
 - **AI agent**：`docs/SKILL.md` 是标准技能格式，开头带 `name` / `description` 的 frontmatter，description 里塞了触发词（「装个 Ubuntu 桌面」「容器没声音」「exe 闪退」「AAudio 桥」之类）。装进 RikkaHub 这类支持技能的客户端后，聊天里提到这些词就会自动加载对应章节。
@@ -77,7 +77,7 @@
 
 ## 文档导航
 
-完整手册在 [`docs/SKILL.md`](docs/SKILL.md)，约 4800 行。按「做完能得到什么」分三层，每一层都能单独收工：
+完整手册在 [`docs/SKILL.md`](docs/SKILL.md)，约 6000 行。按「做完能得到什么」分三层，每一层都能单独收工：
 
 ### A：从空盘到点亮桌面
 
@@ -114,10 +114,11 @@
 | b13 | 收尾清理 |
 | b14 | 常用软件（看图、看视频、听歌、上网） |
 | b15 | Windows 程序的文件关联自动同步 |
+| b16 | 在桌面里双击安装 deb / 运行 AppImage |
 
 ### C：作者自己的安装记录（可选）
 
-改第三方应用的 SQLite 配置、给 .NET 服务配 Azure 权限并部署、国内网盘抠文件、给网页版服务做桌面图标、X11 在后台时怎么截屏。不参与「能不能用」的判定，跳过完全没问题。
+改第三方应用的 SQLite 配置、给 .NET 服务配 Azure 权限并部署、国内网盘抠文件、给网页版服务做桌面图标、X11 在后台时怎么截屏、仿 Windows UAC 的提权闸门（c6，容器从「全程 root」改成「普通用户 + 申请提权」，b16 的 deb 双击安装要靠它）。不参与「能不能用」的判定，跳过完全没问题。
 
 ---
 
@@ -263,6 +264,7 @@ A 层做完之后，建议装一个 KSU 模块当控制台：`/data/adb/modules/
 bin/tasks/start.sh     启动桌面（后台 worker）
 bin/tasks/stop.sh      停止桌面
 bin/tasks/restart.sh   重启
+bin/tasks/xrecover.sh  修复 X11（只换显示层，不卸挂载、不停音频）
 bin/tasks/suspend.sh   挂起 / 解冻（kill -STOP / -CONT）
 bin/tasks/status.sh    状态，2 秒轮询，必须毫秒级
 bin/tasks/gpu.sh       GPU 检测
@@ -349,11 +351,13 @@ KSU 模块                /data/adb/modules/chroot_manager/
 9. **`loader.apk` 权限必须 644**：留 600 时 `app_process` 读不到，表现是静默不启动，日志里什么都没有。
 10. **Termux 的 tmp 目录必须 `chmod 777`**：默认 `drwx------ u0_aXXX`，root 能写但 Xlorie 建 socket 会失败。
 11. **KDE 的 `LANG` 要写三处**，第三处在启动脚本的 `env -i` 里：桌面进程树是从那里长出来的，`/etc/default/locale` 对这种方式完全无效。
-12. **WebUI 的 `status.sh` 不许 chroot**：它每 2 秒跑一次，三次 chroot 加扫全表要 640 ms，请求堆积之后点按钮就像没反应。优化到 122 ms 的做法是一次 `pgrep -x` 拿多个进程。
+12. **WebUI 的 `status.sh` 不许 chroot**：它每 2 秒跑一次，三次 chroot 加扫全表要 640 ms，请求堆积之后点按钮就像没反应。优化方向是去掉 chroot、一次 `pgrep -x` 拿多个进程（早期实测 122 ms；2026-12-14 复测约 480 ms，机子是变慢了，数字当方向看，别当考核指标）。
 13. **慢任务必须后台跑**：GPU 检测同步跑十几秒会把 `ksu.exec` 通道堵死，前端转圈然后报错。
 14. **前端不能等回调才解锁**：回调丢了界面就永久假死。点按钮先乐观改 UI，1.8 秒后无论回调来没来都解锁。
 15. **KSU WebUI 拉起的进程会继承管理器 App 的 cgroup**：`setsid`、root、`PPID=1` 全都不改变 cgroup 归属，App 退到后台被冻结时整组一起冻。表现是管理器显示 `running`、PID 都在，实际 `xdpyinfo` 超时、画面不动。取证看 `/proc/<pid>/wchan` 是不是 `do_freezer_trap`。修法见 a7.7 第⑤条。
 16. **`trap 'handler' INT TERM` 执行完会继续跑**，不是退出。信号里必须显式 `exit`，否则老进程杀不死；另外退出时无条件 `rm -rf` 锁目录，会把接班实例的锁一起删掉，结果是两个守护同时消费同一个队列、同一请求执行两遍。
+17. **Termux:X11 一直「Not connected」不一定是坏了**：1 到 2 秒的过渡画面是正常的。停住不动时先看 `status.sh` 的 `state`，是 `xsstale` 就点「修复 X11」（X server 进程还在，但它缓存的 binder 指向了已经重启的 system_server；重启 App 没用，得连 server 一起换，见 a7.9）。
+18. **`/data` 挂载带 `nosuid`，pkexec / polkit 那套 UAC 在手机容器里走不通**（chroot 里也没有 systemd）。要「普通用户 + 申请提权」得自己写闸门，见 c6。
 
 ---
 
@@ -364,7 +368,7 @@ KSU 模块                /data/adb/modules/chroot_manager/
 ├── README.md                   本文件
 ├── LICENSE
 └── docs/
-    ├── SKILL.md                完整手册（约 5100 行，含所有脚本源码、C 源码、Python 脚本）
+    ├── SKILL.md                完整手册（约 6000 行，含所有脚本源码、C 源码、Python 脚本）
     └── aaudio_bridge_unix.c    容器音频桥（手册 b11.1 里也有全文，单独放一份方便直接编译）
 ```
 
